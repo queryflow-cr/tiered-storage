@@ -367,10 +367,12 @@ module QueryFlow
         end
       end
 
+      # Returns `true` if `op` is a strict comparison that always evaluates to `NULL` when either operand is `NULL`.
       private def strict_null_propagating_comparison?(op : BinaryOp) : Bool
         op.eq? || op.neq? || op.lt? || op.lte? || op.gt? || op.gte?
       end
 
+      # Re-wraps an `Int32Array` with logical type `dt` (e.g. `Date32`) without copying its underlying buffers.
       private def retag_int32(arr : Arrow::Int32Array, dt : Arrow::DataType) : Arrow::Int32Array
         return arr if arr.data_type == dt
         res = Arrow::Int32Array.new(arr.values.retain, arr.length, arr.validity.try(&.retain), dt)
@@ -378,6 +380,7 @@ module QueryFlow
         res
       end
 
+      # Re-wraps an `Int64Array` with logical type `dt` (e.g. `Timestamp` or `Duration`) without copying its underlying buffers.
       private def retag_int64(arr : Arrow::Int64Array, dt : Arrow::DataType) : Arrow::Int64Array
         return arr if arr.data_type == dt
         res = Arrow::Int64Array.new(arr.values.retain, arr.length, arr.validity.try(&.retain), dt)
@@ -385,6 +388,7 @@ module QueryFlow
         res
       end
 
+      # Builds a `CastError` describing an unsupported schema-evolution cast from `src` to `dst`.
       private def unsupported_cast(src : Arrow::DataType, dst : Arrow::DataType) : CastError
         CastError.new("Cannot evolve cold column type from #{src} to #{dst}")
       end

@@ -226,15 +226,18 @@ module QueryFlow
     # Internal single-batch stream feeding `Parquet::Writer` / `Vortex::Writer` with
     # deterministic cleanup on early exit or error.
     private class SingleBatchStream < RecordBatchStream
+      # Schema of the single yielded batch.
       getter schema : Arrow::Schema
       @batch : Arrow::RecordBatch?
       @watermark_sent = false
       @closed = false
 
+      # Creates a stream taking ownership of `batch`.
       def initialize(@schema : Arrow::Schema, batch : Arrow::RecordBatch)
         @batch = batch
       end
 
+      # Emits the single batch, followed by `Watermark::MAX`, and finally `EndOfStream`.
       def next_message : StreamMessage
         return EndOfStream.new if @closed
         if b = @batch
@@ -249,6 +252,7 @@ module QueryFlow
         EndOfStream.new
       end
 
+      # Closes the stream and releases any unconsumed batch.
       def close : Nil
         return if @closed
         @closed = true
@@ -262,13 +266,16 @@ module QueryFlow
     # Zero-IO empty cold stream returned when a predicate on a column missing from
     # an older cold file is provably false (all-NULL comparison) for every row.
     private class EmptyColdStream < RecordBatchStream
+      # Expected output schema of this empty stream.
       getter schema : Arrow::Schema
       @watermark_sent = false
       @closed = false
 
+      # Creates an empty stream with `@schema`.
       def initialize(@schema : Arrow::Schema)
       end
 
+      # Emits `Watermark::MAX` on the first call and `EndOfStream` thereafter.
       def next_message : StreamMessage
         return EndOfStream.new if @closed
         unless @watermark_sent
@@ -279,6 +286,7 @@ module QueryFlow
         EndOfStream.new
       end
 
+      # Marks this stream closed.
       def close : Nil
         @closed = true
       end
@@ -288,6 +296,7 @@ module QueryFlow
     # into the caller's expected projected schema (filling missing columns with nulls,
     # reordering columns, and widening compatible numeric types).
     private class SchemaAdaptStream < RecordBatchStream
+      # Target aligned output schema.
       getter schema : Arrow::Schema
       @inner : RecordBatchStream
       @col_map : Array(Int32?)
@@ -295,6 +304,7 @@ module QueryFlow
       @preserve_dictionary : Bool
       @closed = false
 
+      # Wraps `@inner` to align every yielded batch to `@schema` using `@col_map`.
       def initialize(
         @schema : Arrow::Schema,
         @inner : RecordBatchStream,
@@ -304,6 +314,7 @@ module QueryFlow
       )
       end
 
+      # Pulls the next message from `@inner`, aligning any `RecordBatch` to `@schema`.
       def next_message : StreamMessage
         return EndOfStream.new if @closed
         msg = @inner.next_message
@@ -328,6 +339,7 @@ module QueryFlow
         end
       end
 
+      # Closes this wrapper and its underlying `@inner` stream.
       def close : Nil
         return if @closed
         @closed = true
@@ -338,6 +350,7 @@ module QueryFlow
     # Zero-copy deletion-vector filtering stream that masks out tombstoned
     # file-local row IDs during cold-file scans.
     private class DeletionVectorStream < RecordBatchStream
+      # Output schema matching `@inner`.
       getter schema : Arrow::Schema
       @inner : RecordBatchStream
       @deleted_ids : Set(Int64)
@@ -345,6 +358,7 @@ module QueryFlow
       @row_offset : Int64 = 0_i64
       @closed = false
 
+      # Wraps `@inner`, filtering out all 0-based file-local row IDs present in `@deleted_ids`.
       def initialize(
         @schema : Arrow::Schema,
         @inner : RecordBatchStream,
@@ -353,6 +367,7 @@ module QueryFlow
       )
       end
 
+      # Pulls the next message from `@inner`, masking out tombstoned rows via a `SelectionVector`.
       def next_message : StreamMessage
         return EndOfStream.new if @closed
         loop do
@@ -412,6 +427,7 @@ module QueryFlow
         end
       end
 
+      # Closes this deletion-vector stream and its underlying `@inner` stream.
       def close : Nil
         return if @closed
         @closed = true
@@ -478,6 +494,7 @@ module QueryFlow
       # before spilling to an external `.tombstone` sidecar object (`10_000`).
       INLINE_TOMBSTONE_LIMIT = 10_000
 
+      # Current Arrow schema of this tiered table.
       getter schema : Arrow::Schema
 
       # Underlying object store persisting cold data files, sidecars, and manifests.
@@ -502,6 +519,8 @@ module QueryFlow
         @@flush_ctx_mutex = Sync::Mutex.new
         @@flush_exec_ctx = Atomic(Fiber::ExecutionContext::Parallel?).new(nil)
 
+        # Lazily initializes and returns the shared parallel `Fiber::ExecutionContext`
+        # used for background cold flushes and parallel Vortex encoding.
         protected def self.shared_flush_execution_context : Fiber::ExecutionContext::Parallel
           if ctx = @@flush_exec_ctx.get
             return ctx
@@ -518,6 +537,7 @@ module QueryFlow
         end
       {% end %}
 
+      # Builds a `TaskContext` backed by `pool` (and the shared parallel flush execution context when enabled).
       private def background_task_context(pool : Arrow::MemoryPool) : TaskContext
         {% if flag?(:execution_context) %}
           exec_ctx = @config.vortex_options.execution_context || TieredTable.shared_flush_execution_context
@@ -683,6 +703,7 @@ module QueryFlow
         manifest_store_for(tenant_id).load_latest(bypass_cache: bypass_cache)
       end
 
+      # Returns the latest committed manifest `snapshot_id` for `tenant_id`, or `nil` if unavailable.
       protected def latest_manifest_snapshot_id(tenant_id : String? = nil) : UInt64?
         latest_manifest(tenant_id).try(&.snapshot_id)
       end
@@ -781,6 +802,7 @@ module QueryFlow
         tenants.to_a.sort!
       end
 
+      # Returns (lazily creating) the per-tenant flush serialization mutex.
       private def flush_mutex_for(tenant_id : String) : Sync::Mutex
         if existing = @tenant_hot_mutex.read { @tenant_flush_mutexes[tenant_id]? }
           return existing
@@ -790,6 +812,7 @@ module QueryFlow
         end
       end
 
+      # Returns (lazily creating) the per-tenant hot-to-cold transition `RWLock`.
       private def transition_mutex_for(tenant_id : String) : Sync::RWLock
         if existing = @tenant_hot_mutex.read { @tenant_transition_mutexes[tenant_id]? }
           return existing
@@ -799,6 +822,7 @@ module QueryFlow
         end
       end
 
+      # Returns (lazily creating) the per-tenant atomic in-flight auto-flush guard flag.
       private def auto_flush_flag_for(tenant_id : String) : Atomic(Bool)
         if existing = @tenant_hot_mutex.read { @tenant_auto_flushing[tenant_id]? }
           return existing
@@ -808,6 +832,7 @@ module QueryFlow
         end
       end
 
+      # Returns (lazily creating) the per-tenant atomic in-flight hot-compaction guard flag.
       private def hot_compact_flag_for(tenant_id : String) : Atomic(Bool)
         if existing = @tenant_hot_mutex.read { @tenant_hot_compacting[tenant_id]? }
           return existing
@@ -817,6 +842,7 @@ module QueryFlow
         end
       end
 
+      # Returns (lazily creating) the per-`(tenant_id, bucket_id)` cold compaction mutex.
       private def bucket_compact_mutex_for(tenant_id : String, bucket_id : Int64) : Sync::Mutex
         key = {tenant_id, bucket_id}
         if existing = @bucket_compact_mutex.read { @bucket_compact_locks[key]? }
@@ -827,6 +853,7 @@ module QueryFlow
         end
       end
 
+      # Extracts the tenant identifier from a `.../tenants/<id>/...` cold object path, or `nil`.
       private def extract_tenant_from_path(path : String) : String?
         if m = path.match(/(?:^|\/)tenants\/([^\/]+)\//)
           m[1]
@@ -835,6 +862,7 @@ module QueryFlow
         end
       end
 
+      # Acquires flush mutexes for `tenant_ids` in deterministic sorted order to prevent deadlocks.
       private def with_flush_locks(tenant_ids : Array(String), &block)
         sorted = tenant_ids.uniq.sort
         acquired = Array(Sync::Mutex).new(sorted.size)
@@ -857,6 +885,7 @@ module QueryFlow
         end
       end
 
+      # Returns `Boundedness::Bounded` for `TieredTable` snapshots.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
@@ -914,6 +943,7 @@ module QueryFlow
         strip_cold_suffix(cold_path) + TOMBSTONE_SUFFIX
       end
 
+      # Strips a trailing `.parquet` or `.vortex` extension from `cold_path`.
       private def self.strip_cold_suffix(cold_path : String) : String
         if cold_path.ends_with?(PQ_SUFFIX)
           cold_path[0...(cold_path.size - PQ_SUFFIX.size)]
@@ -961,6 +991,7 @@ module QueryFlow
         node
       end
 
+      # Routes rows of `batch` into per-tenant hot `BatchChain`s using its `"tenant_id"` column.
       private def append_split_by_tenant_column(
         batch : Arrow::RecordBatch,
         col : Arrow::Utf8ViewArray,
@@ -1031,6 +1062,7 @@ module QueryFlow
         chains.any? { |c| chain_needs_flush?(c, now_ns) }
       end
 
+      # Returns `true` if `chain` exceeds configured row, byte, or age flush thresholds at `now_ns`.
       private def chain_needs_flush?(chain : BatchChain, now_ns : Int64) : Bool
         return false if chain.batch_count == 0
         return true if chain.row_count >= @config.hot_max_rows
@@ -1041,6 +1073,7 @@ module QueryFlow
         false
       end
 
+      # Spawns an asynchronous hot-tier small-batch coalescer for `tenant_id` if eligible.
       private def maybe_trigger_hot_compact(tenant_id : String) : Nil
         target = @config.hot_compact_target_rows
         return if target <= 0 || @released.get
@@ -1081,6 +1114,7 @@ module QueryFlow
         end
       end
 
+      # Spawns a non-blocking background flush for `tenant_id` when auto-flush thresholds are crossed.
       private def maybe_trigger_auto_flush(tenant_id : String, now_ns : Int64) : Nil
         return unless @config.auto_flush?
         return unless needs_flush?(tenant_id, now_ns)
@@ -1147,6 +1181,7 @@ module QueryFlow
         total_rows
       end
 
+      # Flushes a single tenant's unflushed hot `BatchChain` to immutable cold storage and updates its manifest.
       private def flush_single_tenant_to_cold(
         pool : Arrow::MemoryPool,
         tenant_id : String,
@@ -1453,6 +1488,7 @@ module QueryFlow
         @fts_cache.put(cold_path, seg)
       end
 
+      # Loads and caches `Vortex::FileMetadata` for `cold_path` from `store`.
       protected def cached_vortex_metadata(store : IOStore::ObjectStore, cold_path : String) : Vortex::FileMetadata
         found, cached = @vortex_meta_cache.fetch_if_present(cold_path)
         return cached.not_nil! if found && cached
@@ -1461,6 +1497,7 @@ module QueryFlow
         @vortex_meta_cache.put(cold_path, meta)
       end
 
+      # Loads and caches `IOFormat::Parquet::FileMetaData` for `cold_path` from `store`.
       protected def cached_parquet_metadata(store : IOStore::ObjectStore, cold_path : String) : IOFormat::Parquet::FileMetaData
         found, cached = @parquet_meta_cache.fetch_if_present(cold_path)
         return cached.not_nil! if found && cached
@@ -1774,6 +1811,7 @@ module QueryFlow
         committed
       end
 
+      # Builds a pinned cold-only `ExecutionPlan` (with residual filter, projection, and limit) for a historical snapshot.
       private def build_snapshot_scan_plan(
         snap : TableManifest?,
         tenant_id : String?,
@@ -1869,6 +1907,7 @@ module QueryFlow
         end
       end
 
+      # Compacts eligible small or tombstoned cold files within a single manifest grouped by `(tenant_id, time_bucket)`.
       private def compact_single_manifest(
         pool : Arrow::MemoryPool,
         min_files : Int32,
@@ -2064,6 +2103,7 @@ module QueryFlow
         gc_pending_deletes_internal(now_ns, fencing_token, tenant_id)
       end
 
+      # Dispatches deferred pending-delete garbage collection across one or all tenant manifests.
       private def gc_pending_deletes_internal(
         now_ns : Int64,
         fencing_token : UInt64?,
@@ -2079,6 +2119,7 @@ module QueryFlow
         gc_pending_deletes_for_manifest(now_ns, fencing_token, tenant_id)
       end
 
+      # Commits removal of expired `pending_deletes` entries for one manifest and deletes their objects.
       private def gc_pending_deletes_for_manifest(
         now_ns : Int64,
         fencing_token : UInt64?,
@@ -2427,6 +2468,7 @@ module QueryFlow
         run_retention_for_manifest(cutoff_ns, tenant_id, fencing_token)
       end
 
+      # Enforces retention cutoff `cutoff_ns` against a single manifest (or legacy cold directory).
       private def run_retention_for_manifest(
         cutoff_ns : Int64,
         tenant_id : String?,
@@ -2550,6 +2592,7 @@ module QueryFlow
         ScopedTieredTable.new(self, scope, tenant_id: tenant_id, assigned_files: assigned_files)
       end
 
+      # Reports `FilterPushdown::Inexact` for prunable predicates and `Unsupported` for others.
       def supports_filter_pushdown(filters : Array(LogicalExpr)) : Array(FilterPushdown)
         filters.map do |f|
           if pushable_filter?(f)
@@ -2649,6 +2692,7 @@ module QueryFlow
         {hot_batches, matched_cold, pruned}
       end
 
+      # Discovers active cold `ManifestFileEntry` records together with their manifest `snapshot_id`.
       protected def discover_cold_entries_with_snapshot(
         tenant_id : String? = nil,
         assigned_files : Set(String)? = nil,
@@ -2696,6 +2740,7 @@ module QueryFlow
         {snap_id, entries}
       end
 
+      # Discovers active cold `ManifestFileEntry` records for `tenant_id` (optionally filtered by `assigned_files`).
       protected def discover_cold_entries(
         tenant_id : String? = nil,
         assigned_files : Set(String)? = nil,
@@ -2704,6 +2749,7 @@ module QueryFlow
         discover_cold_entries_with_snapshot(tenant_id, assigned_files: assigned_files, sort: sort)[1]
       end
 
+      # Prunes raw cold file paths against `filters`, returning `{matched_paths, pruned_count}`.
       protected def filter_cold_files(
         candidates : Array(String),
         filters : Array(LogicalExpr),
@@ -2714,6 +2760,7 @@ module QueryFlow
         {matched.map(&.path), pruned}
       end
 
+      # Prunes cold `ManifestFileEntry` candidates using zone maps, `.tidx`, `.fts`, and `.cidx` indexes.
       protected def filter_cold_entries(
         candidates : Array(ManifestFileEntry),
         filters : Array(LogicalExpr),
@@ -2815,6 +2862,7 @@ module QueryFlow
         {matched, pruned}
       end
 
+      # Iteratively splits top-level `AND` expressions and yields each leaf conjunct.
       private def each_conjunct(expr : LogicalExpr, &) : Nil
         unless expr.is_a?(BinaryExpr) && expr.op.and?
           yield expr
@@ -2831,6 +2879,7 @@ module QueryFlow
         end
       end
 
+      # Extracts a top-level string equality literal for `col_name` from `filters`, or `nil`.
       private def extract_equality_string(filters : Array(LogicalExpr), col_name : String) : String?
         filters.each do |filter|
           each_conjunct(filter) do |conj|
@@ -2853,6 +2902,7 @@ module QueryFlow
         nil
       end
 
+      # Extracts `{query, match_all}` tuples for `fts_match` / `fts_match_any` predicates on configured FTS columns.
       private def extract_fts_queries(filters : Array(LogicalExpr)) : Array({String, Bool})
         fts_queries = [] of {String, Bool} # {query, match_all}
         filters.each do |filter|
@@ -2876,6 +2926,7 @@ module QueryFlow
         fts_queries
       end
 
+      # Returns `true` if `entry`'s persisted `.fts` segment provably prunes any query in `fts_queries`.
       private def fts_pruned_queries?(entry : ManifestFileEntry, fts_queries : Array({String, Bool})) : Bool
         return false if fts_queries.empty?
         seg = load_fts_segment(entry.path, fts_path: entry.fts_index_path)
@@ -2883,10 +2934,12 @@ module QueryFlow
         fts_queries.any? { |q, match_all| !seg.might_match_query?(q, match_all: match_all) }
       end
 
+      # Returns `true` if `entry`'s persisted `.fts` segment provably prunes any FTS predicate in `filters`.
       private def fts_pruned?(entry : ManifestFileEntry, filters : Array(LogicalExpr)) : Bool
         fts_pruned_queries?(entry, extract_fts_queries(filters))
       end
 
+      # Loads and caches the `{min_time_ns, max_time_ns}` range for `time_col` from a Vortex file's zone maps.
       private def cached_vortex_time_range(cold_path : String, time_col : String) : {Int64, Int64}?
         found, cached = @vortex_time_range_cache.fetch_if_present(cold_path)
         return cached if found
@@ -2934,6 +2987,7 @@ module QueryFlow
         @vortex_time_range_cache.put(cold_path, range)
       end
 
+      # Extracts tightened inclusive `{min_ns, max_ns}` bounds for `time_col` from `filters`.
       private def extract_time_bounds(filters : Array(LogicalExpr), time_col : String) : {Int64?, Int64?}
         min_ns : Int64? = nil
         max_ns : Int64? = nil
@@ -2943,6 +2997,7 @@ module QueryFlow
         {min_ns, max_ns}
       end
 
+      # Recursively tightens `{min_ns, max_ns}` from comparison predicates on `time_col` within `expr`.
       private def update_time_bounds(
         expr : LogicalExpr,
         time_col : String,
@@ -3069,6 +3124,7 @@ module QueryFlow
         @mmap_store.try(&.evict_all)
       end
 
+      # Loads all tombstoned 0-based file-local row IDs for `entry` from inline metadata and any `.tombstone` sidecar.
       protected def load_deleted_row_ids(entry : ManifestFileEntry) : Set(Int64)
         ids = Set(Int64).new
         entry.deleted_row_ids.each { |rid| ids << rid }
@@ -3080,6 +3136,7 @@ module QueryFlow
         ids
       end
 
+      # Returns the chunk count of a cold `.vortex` entry (or `1` for Parquet, tombstoned, or unreadable files).
       protected def cold_vortex_chunk_count(entry : ManifestFileEntry) : Int32
         return 1 if entry.has_deletions? || !entry.path.ends_with?(VTX_SUFFIX)
         meta = cached_vortex_metadata(cold_read_store, entry.path)
@@ -3149,6 +3206,7 @@ module QueryFlow
         nil
       end
 
+      # Opens a `RecordBatchStream` for cold file `entry` with schema evolution, chunk pruning, and tombstone filtering.
       protected def open_cold_entry_stream(
         store : IOStore::ObjectStore,
         entry : ManifestFileEntry,
@@ -3331,6 +3389,7 @@ module QueryFlow
         end
       end
 
+      # Returns the sorted intersection of two sorted chunk index arrays `a` and `b`.
       private def intersect_sorted_chunks(a : Array(Int32), b : Array(Int32)) : Array(Int32)
         out = Array(Int32).new(Math.min(a.size, b.size))
         i = 0
@@ -3351,6 +3410,7 @@ module QueryFlow
         out
       end
 
+      # Concatenates `batches`, encodes and uploads a compacted cold file with sidecars, and returns its `ManifestFileEntry`.
       private def write_compacted_chunk(
         batches : Array(Arrow::RecordBatch),
         tenant_id : String,
@@ -3408,6 +3468,7 @@ module QueryFlow
         end
       end
 
+      # Computes a fast upper-bound byte-size estimate of `batch` for compaction target sizing.
       private def estimate_batch_bytes(batch : Arrow::RecordBatch) : Int64
         # Lightweight upper-bound memory estimate for streaming compaction target_file_bytes
         est = batch.row_count.to_i64 * batch.column_count.to_i64 * 16_i64
@@ -3428,6 +3489,7 @@ module QueryFlow
         est
       end
 
+      # Evaluates whether boolean column `arr` is non-null and `true` at physical row index `row`.
       private def eval_bool_true?(arr : Arrow::ColumnArray, row : Int32) : Bool
         if arr.is_a?(Arrow::ConstantArray)
           return eval_bool_true?(arr.value, 0)
@@ -3436,6 +3498,7 @@ module QueryFlow
         arr.as(Arrow::BooleanArray).raw_value(row)
       end
 
+      # Returns `true` if `expr` can be used for manifest, `.cidx`, `.fts`, or hot-node pruning.
       private def pushable_filter?(expr : LogicalExpr) : Bool
         case expr
         when BinaryExpr
@@ -3461,6 +3524,7 @@ module QueryFlow
         end
       end
 
+      # Sorts `dense` and encodes cold data bytes alongside optional `.cidx`, `.fts`, time bounds, and column stats.
       private def encode_cold_artifacts(
         dense : Arrow::RecordBatch,
         pool : Arrow::MemoryPool,
@@ -3816,6 +3880,7 @@ module QueryFlow
         order
       end
 
+      # Computes a stable multi-column sort permutation across `comparators`, returning `nil` if already sorted.
       private def compute_multi_column_sort_order(
         comparators : Array(Proc(Int32, Int32, Int32)),
         rc : Int32,
@@ -3849,6 +3914,7 @@ module QueryFlow
         order
       end
 
+      # Returns `true` if `0...rc` is already non-decreasing according to the yielded row comparator.
       @[AlwaysInline]
       private def already_sorted?(rc : Int32, & : Int32, Int32 -> Int32) : Bool
         i = 1
@@ -3859,6 +3925,7 @@ module QueryFlow
         true
       end
 
+      # Compares nullable primitive elements at indices `a` and `b` with `NULLS LAST` ordering.
       @[AlwaysInline]
       private def cmp_nullable_ord(col, ptr, a : Int32, b : Int32) : Int32
         na = col.null?(a)
@@ -3946,6 +4013,7 @@ module QueryFlow
         end
       end
 
+      # Total-order float comparison placing `NaN` values last.
       private def compare_floats(a : Float64, b : Float64) : Int32
         return 0 if a.nan? && b.nan?
         return 1 if a.nan?
@@ -3953,6 +4021,7 @@ module QueryFlow
         (a <=> b) || 0
       end
 
+      # Lexicographically compares two `Bytes` slices using `memcmp`.
       private def compare_byte_slices(a : Bytes, b : Bytes) : Int32
         lim = Math.min(a.size, b.size)
         if lim > 0
@@ -3962,6 +4031,7 @@ module QueryFlow
         a.size <=> b.size
       end
 
+      # Builds a serialized BM25 `Search::InvertedIndexSegment` over configured `fts_columns`, or `nil` if empty.
       private def build_fts_segment_bytes(batch : Arrow::RecordBatch) : Bytes?
         col_indices = [] of Int32
         @config.fts_columns.each do |cname|
@@ -4007,6 +4077,7 @@ module QueryFlow
         builder.finish.to_bytes
       end
 
+      # Allocates the next monotonic `{cold_path, cidx_path, fts_path}` tuple for `ts_ns` and `tenant_id`.
       private def next_part_paths(ts_ns : Int64, tenant_id : String = @config.tenant_id) : {String, String, String}
         seq = @part_seq.add(1_u64) + 1_u64
         suffix = @config.cold_format.vortex? ? VTX_SUFFIX : PQ_SUFFIX
@@ -4030,6 +4101,7 @@ module QueryFlow
         {cold_path, TieredTable.cidx_path_for(cold_path), TieredTable.fts_path_for(cold_path)}
       end
 
+      # Extracts the first positive timestamp from `config.time_column` in `batch`, falling back to `Time.utc`.
       private def extract_batch_timestamp_ns(batch : Arrow::RecordBatch) : Int64
         if tc = @config.time_column
           if idx = @schema.index_of?(tc)
@@ -4046,6 +4118,7 @@ module QueryFlow
         Time.utc.to_unix_ns.to_i64
       end
 
+      # Infers an upper-bound timestamp in nanoseconds from Hive date partitions or filename timestamp prefixes.
       private def infer_max_time_ns_from_path(path : String) : Int64?
         if m = path.match(/year=(\d{4})\/month=(\d{2})\/day=(\d{2})/)
           y = m[1].to_i
@@ -4064,11 +4137,13 @@ module QueryFlow
         nil
       end
 
+      # Deletes `all_paths` from object storage and evicts `cold_paths` from all local metadata and index caches.
       private def delete_paths_and_evict_caches(all_paths : Array(String), cold_paths : Array(String)) : Nil
         @store.delete_many(all_paths) unless all_paths.empty?
         evict_cold_caches(cold_paths)
       end
 
+      # Evicts `cold_paths` from file listing, metadata, time-range, `.cidx`, `.fts`, and mmap caches.
       private def evict_cold_caches(cold_paths : Array(String)) : Nil
         @cache_mutex.write do
           @cold_files_cache.clear
@@ -4083,6 +4158,7 @@ module QueryFlow
         end
       end
 
+      # Scans this node's existing cold files to recover the highest persisted part sequence number.
       private def discover_max_part_seq : UInt64
         max_seq = 0_u64
         node_tag = "-#{@config.node_id}-"
@@ -4147,14 +4223,17 @@ module QueryFlow
       )
       end
 
+      # Returns the underlying `TieredTable`'s current Arrow schema.
       def schema : Arrow::Schema
         @table.schema
       end
 
+      # Returns the underlying `TieredTable`'s boundedness (`Boundedness::Bounded`).
       def boundedness : Boundedness
         @table.boundedness
       end
 
+      # Returns manifest-backed `TableStatistics` scoped to `#scope` and `#tenant_id`.
       def statistics : TableStatistics?
         eff_tid = @tenant_id || (@table.config.multi_tenant? ? @table.config.tenant_id : nil)
         if snap = @table.latest_manifest(eff_tid)
@@ -4171,6 +4250,7 @@ module QueryFlow
         @table.statistics(eff_tid)
       end
 
+      # Delegates filter pushdown support classification to `#table`.
       def supports_filter_pushdown(filters : Array(LogicalExpr)) : Array(FilterPushdown)
         @table.supports_filter_pushdown(filters)
       end
@@ -4319,6 +4399,7 @@ module QueryFlow
         Partitioning::Unknown.new(@partitions)
       end
 
+      # Returns a copy of this scan plan carrying a soft row-limit hint for early Vortex chunk stopping.
       def with_soft_limit_hint(limit : Int64) : ExecutionPlan
         return self if limit <= 0_i64 || @soft_limit_hint == limit
         TieredScanExec.new(
@@ -4340,6 +4421,7 @@ module QueryFlow
         )
       end
 
+      # Returns a copy of this scan plan with dictionary-encoded column preservation toggled to `enabled`.
       def with_preserve_dictionary(enabled : Bool = true) : ExecutionPlan
         return self if @preserve_dictionary == enabled
         TieredScanExec.new(
@@ -4361,6 +4443,7 @@ module QueryFlow
         )
       end
 
+      # Scales this scan plan up to `target_partitions` parallel partitions across hot batches and cold files/chunks.
       def with_target_partitions(target_partitions : Int32) : ExecutionPlan
         if @partitions == 1 && @fetch.nil? && target_partitions > 1
           tid = @tenant_id || @table.config.tenant_id
@@ -4418,6 +4501,7 @@ module QueryFlow
         self
       end
 
+      # Estimates total rows to be scanned across hot and cold tiers (capped by `#fetch` when set).
       def estimated_row_count : Int64?
         est = 0_i64
         if @scope.all? || @scope.hot_only?
@@ -4540,11 +4624,16 @@ module QueryFlow
         )
       end
 
+      # A single cold scan work unit pairing a `ManifestFileEntry` with optional pre-pruned Vortex chunk indices.
       private struct ColdScanUnit
+        # Cold file manifest entry to scan.
         getter entry : ManifestFileEntry
+        # Optional subset of Vortex chunk indices assigned to this scan unit (`nil` scans the whole file).
         getter chunk_indices : Array(Int32)?
+        # Whether `#chunk_indices` already incorporates `.cidx` SBBF and Vortex zone-map pruning.
         getter? chunks_pre_pruned : Bool
 
+        # Creates a new `ColdScanUnit`.
         def initialize(
           @entry : ManifestFileEntry,
           @chunk_indices : Array(Int32)? = nil,
@@ -4683,7 +4772,10 @@ module QueryFlow
         write_line(io, indent, parts.join(' '))
       end
 
+      # `RecordBatchStream` draining snapshotted hot batches followed by cold Parquet/Vortex scan units
+      # with optional background prefetching, fetch-limit slicing, and scan-byte accounting.
       private class TieredScanStream < RecordBatchStream
+        # Output Arrow schema of batches emitted by this stream.
         getter schema : Arrow::Schema
         @table : TieredTable
         @full_schema : Arrow::Schema
@@ -4710,6 +4802,7 @@ module QueryFlow
         @watermark_sent = false
         @closed = Atomic(Bool).new(false)
 
+        # Creates a `TieredScanStream` taking ownership of retained `@hot_batches` and cold `@cold_entries`.
         def initialize(
           @table,
           @schema,
@@ -4735,6 +4828,7 @@ module QueryFlow
           end
         end
 
+        # Spawns a background fiber that prefetches cold file streams into a bounded channel.
         private def start_prefetcher : Nil
           cap = Math.max(2, @table.config.scan_prefetch * 2)
           ch = Channel(StreamMessage).new(cap)
@@ -4853,6 +4947,7 @@ module QueryFlow
           end
         end
 
+        # Emits the next hot or cold `RecordBatch`, followed by `Watermark::MAX` and `EndOfStream`.
         def next_message : StreamMessage
           if @closed.get || @context.cancelled?
             close
@@ -5003,6 +5098,7 @@ module QueryFlow
           EndOfStream.new
         end
 
+        # Idempotently closes active cold streams, cancels prefetching, and releases all queued batches.
         def close : Nil
           return if @closed.swap(true)
           close_remaining_hot
@@ -5026,6 +5122,7 @@ module QueryFlow
           end
         end
 
+        # Records estimated scanned bytes on `@context`, releasing `batch` and closing the stream if limits are exceeded.
         private def record_batch_scan_bytes!(batch : Arrow::RecordBatch) : Nil
           @context.record_scan_bytes!(ColumnarSpillCodec.estimate_batch_bytes(batch))
         rescue ex
@@ -5034,6 +5131,7 @@ module QueryFlow
           raise ex
         end
 
+        # Releases all unconsumed hot `RecordBatch` handles remaining in `@hot_batches`.
         private def close_remaining_hot : Nil
           while @hot_idx < @hot_batches.size
             @hot_batches[@hot_idx].release
@@ -5041,6 +5139,7 @@ module QueryFlow
           end
         end
 
+        # Slices `batch` down to the remaining `@fetch` row allowance if needed.
         private def apply_fetch_limit(batch : Arrow::RecordBatch) : Arrow::RecordBatch
           if f = @fetch
             rem = (f - @emitted).to_i32

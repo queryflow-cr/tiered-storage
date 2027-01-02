@@ -153,17 +153,27 @@ module QueryFlow
     # raw.release
     # ```
     class RollupManager
+      # Composite key identifying a single `(tenant_id, series_id, bucket_start_ns)` rollup bucket.
       private record BucketKey, tenant_id : String, series_id : String, bucket_start_ns : Int64
 
+      # Mutable per-bucket accumulator tracking min, max, sum, count, and chronologically last value.
       private class BucketAcc
+        # Minimum observed metric value in the bucket.
         property min_val : Float64
+        # Maximum observed metric value in the bucket.
         property max_val : Float64
+        # Running sum of observed metric values in the bucket.
         property sum_val : Float64
+        # Number of samples accumulated in the bucket.
         property count_val : Int64
+        # Metric value from the latest sample by `(timestamp, sequence)`.
         property last_val : Float64
+        # Timestamp in nanoseconds of the latest sample observed.
         property last_ts : Int64
+        # Tie-breaking ingestion sequence number of the latest sample observed.
         property last_seq : Int64
 
+        # Initializes a bucket accumulator from its first sample `(val, ts, seq)`.
         def initialize(val : Float64, ts : Int64, seq : Int64)
           @min_val = val
           @max_val = val
@@ -174,6 +184,7 @@ module QueryFlow
           @last_seq = seq
         end
 
+        # Incorporates an individual raw metric sample `(val, ts, seq)` into this bucket.
         def add(val : Float64, ts : Int64, seq : Int64) : Nil
           @min_val = val if val < @min_val
           @max_val = val if val > @max_val
@@ -186,6 +197,7 @@ module QueryFlow
           end
         end
 
+        # Merges a pre-aggregated partial rollup bucket into this accumulator.
         def merge(min_v : Float64, max_v : Float64, sum_v : Float64, count_v : Int64, last_v : Float64, order_seq : Int64) : Nil
           @min_val = min_v if min_v < @min_val
           @max_val = max_v if max_v > @max_val
@@ -198,16 +210,20 @@ module QueryFlow
         end
       end
 
+      # Single-batch `RecordBatchStream` adapter used to serialize one rollup batch to Parquet/Vortex.
       private class RollupSingleBatchStream < RecordBatchStream
+        # Schema of the yielded rollup batch.
         getter schema : Arrow::Schema
         @batch : Arrow::RecordBatch?
         @watermark_sent = false
         @closed = false
 
+        # Creates a single-batch stream taking ownership of `batch`.
         def initialize(@schema : Arrow::Schema, batch : Arrow::RecordBatch)
           @batch = batch
         end
 
+        # Emits the single batch, followed by `Watermark::MAX`, and finally `EndOfStream`.
         def next_message : StreamMessage
           return EndOfStream.new if @closed
           if b = @batch
@@ -222,6 +238,7 @@ module QueryFlow
           EndOfStream.new
         end
 
+        # Closes the stream and releases any unconsumed batch.
         def close : Nil
           return if @closed
           @closed = true
@@ -506,6 +523,7 @@ module QueryFlow
         deleted_total
       end
 
+      # Serializes and writes a single rollup batch to object storage and commits it to the tier manifest.
       private def persist_rollup_batch(
         tier : RollupTier,
         batch : Arrow::RecordBatch,
@@ -557,6 +575,7 @@ module QueryFlow
         path
       end
 
+      # Opens a Parquet or Vortex `RecordBatchStream` for a persisted rollup cold file.
       private def open_rollup_stream(path : String, ctx : TaskContext) : RecordBatchStream
         if path.ends_with?(".vortex")
           meta = Vortex::Reader.read_metadata(@store, path)
@@ -567,6 +586,7 @@ module QueryFlow
         end
       end
 
+      # Materializes sorted bucket accumulators into a canonical rollup `Arrow::RecordBatch`.
       private def build_batch_from_accs(
         accs : Hash(BucketKey, BucketAcc),
         pool : Arrow::MemoryPool,
@@ -616,6 +636,7 @@ module QueryFlow
         Arrow::RecordBatch.new(@rollup_schema, cols, n, nil)
       end
 
+      # Extracts a non-null integer timestamp value at `row` as `Int64`, or `nil` if unsupported.
       private def extract_int64(col : Arrow::ColumnArray, row : Int32) : Int64?
         case col
         when Arrow::Int64Array  then col.raw_value(row)
@@ -626,6 +647,7 @@ module QueryFlow
         end
       end
 
+      # Extracts a non-null numeric value at `row` as `Float64`, or `nil` if unsupported.
       private def extract_float64(col : Arrow::ColumnArray, row : Int32) : Float64?
         case col
         when Arrow::Float64Array then col.raw_value(row)
@@ -638,6 +660,7 @@ module QueryFlow
         end
       end
 
+      # Extracts a non-null string or integer identifier at `row` as `String`.
       private def extract_string(col : Arrow::ColumnArray, row : Int32) : String
         case col
         when Arrow::Utf8ViewArray then String.new(col.raw_bytes(row))

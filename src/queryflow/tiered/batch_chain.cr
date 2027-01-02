@@ -41,15 +41,23 @@ module QueryFlow
       # Maximum unique dictionary entries permitted in a cached shadow `DictionaryArray`.
       DICT_MAX_UNIQUE = 4_096
 
+      # Dictionary cache state indicating shadow encoding has not been attempted yet.
       private DICT_STATE_UNCOMPUTED = 0_u8
-      private DICT_STATE_CACHED     = 1_u8
+      # Dictionary cache state indicating a shadow `DictionaryArray` is cached for the column.
+      private DICT_STATE_CACHED = 1_u8
+      # Dictionary cache state indicating the column failed cardinality or type eligibility checks.
       private DICT_STATE_INELIGIBLE = 2_u8
 
+      # Open-addressed hash table slot used during off-GC shadow dictionary encoding.
       private struct HotDictSlot
+        # Pre-computed XXH64 hash of the interned string bytes.
         property hash : UInt64
+        # 1-based dictionary code (`0` denotes an empty slot).
         property code_plus_1 : UInt32
+        # Byte length of the interned string value.
         property slen : Int32
 
+        # Creates a new `HotDictSlot`.
         def initialize(@hash : UInt64 = 0_u64, @code_plus_1 : UInt32 = 0_u32, @slen : Int32 = 0)
         end
       end
@@ -280,6 +288,7 @@ module QueryFlow
         end
       end
 
+      # Pre-computes and caches a shadow `DictionaryArray` for `col_idx` if it is low-cardinality.
       private def prebuild_dict(col_idx : Int32, pool : Arrow::MemoryPool) : Nil
         ncols = @batch.column_count
         return if col_idx < 0 || col_idx >= ncols
@@ -592,50 +601,78 @@ module QueryFlow
         In
       end
 
+      # Compiled integer zone-map predicate against a hot `ChainNode` column.
       private struct IntPred
+        # Resolved 0-based column index in the chain schema.
         getter col_idx : Int32
+        # Comparison operator.
         getter op : Op
+        # Scalar threshold value for non-`IN` comparisons.
         getter val : Int64
+        # Candidate values for `Op::In` predicates.
         getter in_vals : Array(Int64)?
 
+        # Creates a new `IntPred`.
         def initialize(@col_idx : Int32, @op : Op, @val : Int64 = 0_i64, @in_vals : Array(Int64)? = nil)
         end
       end
 
+      # Compiled floating-point zone-map predicate against a hot `ChainNode` column.
       private struct FloatPred
+        # Resolved 0-based column index in the chain schema.
         getter col_idx : Int32
+        # Comparison operator.
         getter op : Op
+        # Scalar threshold value for non-`IN` comparisons.
         getter val : Float64
+        # Candidate values for `Op::In` predicates.
         getter in_vals : Array(Float64)?
 
+        # Creates a new `FloatPred`.
         def initialize(@col_idx : Int32, @op : Op, @val : Float64 = 0.0, @in_vals : Array(Float64)? = nil)
         end
       end
 
+      # Compiled string zone-map predicate against a hot `ChainNode` column.
       private struct StrPred
+        # Resolved 0-based column index in the chain schema.
         getter col_idx : Int32
+        # Comparison operator.
         getter op : Op
+        # Scalar threshold string for non-`IN` comparisons.
         getter val : String
+        # Candidate strings for `Op::In` predicates.
         getter in_vals : Array(String)?
 
+        # Creates a new `StrPred`.
         def initialize(@col_idx : Int32, @op : Op, @val : String = "", @in_vals : Array(String)? = nil)
         end
       end
 
+      # Compiled `IS NULL` / `IS NOT NULL` predicate against a hot `ChainNode` column.
       private struct NullPred
+        # Resolved 0-based column index in the chain schema.
         getter col_idx : Int32
+        # `true` for `IS NULL`, `false` for `IS NOT NULL`.
         getter? is_null : Bool
 
+        # Creates a new `NullPred`.
         def initialize(@col_idx : Int32, @is_null : Bool)
         end
       end
 
+      # Compiled SBBF Bloom equality or `IN` predicate with pre-computed XXH64 hash(es).
       private struct BloomPred
+        # Resolved 0-based column index in the chain schema.
         getter col_idx : Int32
+        # Pre-computed XXH64 hash for single-value equality predicates.
         getter hash : UInt64
+        # Pre-computed XXH64 hashes for `IN (...)` predicates.
         getter in_hashes : Array(UInt64)?
+        # `true` when the literal is out of range for the column type and can never match.
         getter? impossible : Bool
 
+        # Creates a new `BloomPred`.
         def initialize(
           @col_idx : Int32,
           @hash : UInt64 = 0_u64,
@@ -1011,6 +1048,7 @@ module QueryFlow
         true
       end
 
+      # Iteratively splits top-level `AND` expressions and yields each leaf conjunct.
       private def self.each_conjunct(expr : LogicalExpr, &) : Nil
         unless expr.is_a?(BinaryExpr) && expr.op.and?
           yield expr
@@ -1027,6 +1065,7 @@ module QueryFlow
         end
       end
 
+      # Extracts an `Int64` value from `lit` if it is a lossless integer scalar, otherwise `nil`.
       private def self.extract_i64(lit : ScalarValue) : Int64?
         case raw = lit.value
         when Int64  then raw
@@ -1041,6 +1080,7 @@ module QueryFlow
         end
       end
 
+      # Extracts a `Float64` value from `lit` if it is a floating-point scalar, otherwise `nil`.
       private def self.extract_f64(lit : ScalarValue) : Float64?
         case raw = lit.value
         when Float64 then raw
@@ -1183,6 +1223,7 @@ module QueryFlow
     class BatchChain
       include TableProvider
 
+      # Current Arrow schema of all batches held in this hot chain.
       getter schema : Arrow::Schema
 
       # Resolved column indices eligible for lazy per-node SBBF Bloom pruning.
@@ -1205,6 +1246,7 @@ module QueryFlow
         @bloom_col_indices = resolve_bloom_indices(@schema, @bloom_columns)
       end
 
+      # Resolves configured Bloom column names into deduplicated 0-based indices in `schema`.
       private def resolve_bloom_indices(schema : Arrow::Schema, names : Array(String)) : Array(Int32)
         indices = [] of Int32
         names.each do |col_name|
@@ -1242,6 +1284,7 @@ module QueryFlow
         end
       end
 
+      # Returns `Boundedness::Bounded` since `BatchChain` snapshots finite unflushed batches.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
@@ -1824,6 +1867,7 @@ module QueryFlow
         [] of ExecutionPlan
       end
 
+      # Returns a copy of this scan plan with dictionary preservation toggled to `enabled`.
       def with_preserve_dictionary(enabled : Bool = true) : ExecutionPlan
         return self if @preserve_dictionary == enabled
         BatchChainScanExec.new(@chain, @projection, @filters, @fetch, preserve_dictionary: enabled)
@@ -1857,7 +1901,9 @@ module QueryFlow
         write_line(io, indent, parts.join(' '))
       end
 
+      # `RecordBatchStream` emitting retained hot `BatchChain` batches with optional projection and limit.
       private class BatchChainStream < RecordBatchStream
+        # Output Arrow schema of batches emitted by this stream.
         getter schema : Arrow::Schema
         @batches : Array(Arrow::RecordBatch)
         @projection : Array(Int32)?
@@ -1869,10 +1915,12 @@ module QueryFlow
         @watermark_sent = false
         @closed = false
 
+        # Creates a stream taking ownership of the retained `RecordBatch` handles in `@batches`.
         def initialize(@schema, @batches, @projection, @fetch, @context)
           @cancellation = @context.cancellation
         end
 
+        # Emits the next projected/sliced hot batch, `Watermark::MAX`, or `EndOfStream`.
         def next_message : StreamMessage
           if @closed || @cancellation.cancelled?
             close
@@ -1929,6 +1977,7 @@ module QueryFlow
           EndOfStream.new
         end
 
+        # Closes the stream and deterministically releases any unyielded `RecordBatch` handles.
         def close : Nil
           return if @closed
           @closed = true

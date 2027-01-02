@@ -150,6 +150,7 @@ module QueryFlow
         end
       end
 
+      # Recursively collects relative keys under `prefix` from a `LocalObjectStore`.
       private def walk_local(
         store : IOStore::LocalObjectStore,
         prefix : String,
@@ -173,6 +174,7 @@ module QueryFlow
         end
       end
 
+      # Recursively traverses `dir_fs` and appends relative file paths to `out_paths`.
       private def collect_dir(dir_fs : String, rel_prefix : String, out_paths : Array(String)) : Nil
         Dir.children(dir_fs).each do |child|
           child_fs = File.join(dir_fs, child)

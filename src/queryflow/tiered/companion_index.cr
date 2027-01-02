@@ -142,6 +142,7 @@ module QueryFlow
         @recip = @m > 1_u64 ? ((1_u128 << 64) // @m.to_u128) : 0_u128
       end
 
+      # Fast modulo reduction `h % @bit_count` using bitmasking for powers of two or reciprocal multiplication.
       @[AlwaysInline]
       private def reduce_mod(h : UInt64) : Int32
         if @is_pow2
@@ -409,16 +410,19 @@ module QueryFlow
         new(bits)
       end
 
+      # Lowercases an ASCII uppercase byte `'A'..'Z'`, leaving all other bytes unchanged.
       @[AlwaysInline]
       private def ascii_lower(b : UInt8) : UInt8
         (b >= 65_u8 && b <= 90_u8) ? (b + 32_u8) : b
       end
 
+      # Sets the bit at 0-based bit index `pos` in `@bits`.
       @[AlwaysInline]
       private def set_bit(pos : Int32) : Nil
         @bits[pos >> 3] |= (1_u8 << (pos & 7))
       end
 
+      # Returns `true` if the bit at 0-based bit index `pos` in `@bits` is set.
       @[AlwaysInline]
       private def bit_set?(pos : Int32) : Bool
         (@bits[pos >> 3] & (1_u8 << (pos & 7))) != 0_u8
@@ -481,14 +485,23 @@ module QueryFlow
       # query literals (e.g. Int64 literal against Int32 column) hash with exact width
       # compatibility and zero false negatives.
       enum SbbfValueKind : UInt8
-        Bytes   =   0_u8
-        Int64   =   1_u8
-        Int32   =   2_u8
-        Uint64  =   3_u8
-        Uint32  =   4_u8
-        Float64 =   5_u8
-        Float32 =   6_u8
-        Bool    =   7_u8
+        # Raw UTF-8 or binary byte slices (`Utf8ViewArray`, `BinaryViewArray`).
+        Bytes = 0_u8
+        # Signed 64-bit integer values (`Int64Array`).
+        Int64 = 1_u8
+        # Signed 32-bit (and narrower signed) integer values (`Int32Array`, `Int16Array`, `Int8Array`).
+        Int32 = 2_u8
+        # Unsigned 64-bit integer values (`UInt64Array`).
+        Uint64 = 3_u8
+        # Unsigned 32-bit (and narrower unsigned) integer values (`UInt32Array`, `UInt16Array`, `UInt8Array`).
+        Uint32 = 4_u8
+        # 64-bit IEEE floating-point values (`Float64Array`).
+        Float64 = 5_u8
+        # 32-bit IEEE floating-point values (`Float32Array`).
+        Float32 = 6_u8
+        # Boolean values (`BooleanArray`).
+        Bool = 7_u8
+        # Fallback or unsupported column type (probed conservatively).
         Unknown = 255_u8
 
         # Infers the canonical SBBF value hashing kind for an `Arrow::ColumnArray`.
@@ -605,11 +618,16 @@ module QueryFlow
         filter.matching_chunks(self)
       end
 
+      # Direct-mapped cache entry for deduplicating repeated string slices during trigram indexing.
       private struct CachedTrigramSlice
+        # Pointer to the cached string's bytes inside the pinned `Utf8ViewArray` buffer.
         property ptr : Pointer(UInt8)
+        # Byte length of the cached string (`-1` denotes an empty cache slot).
         property len : Int32
+        # Pre-computed `IndexHash.fast_hash64` digest of the cached slice.
         property hash : UInt64
 
+        # Creates a new `CachedTrigramSlice` cache entry.
         def initialize(@ptr : Pointer(UInt8) = Pointer(UInt8).null, @len : Int32 = -1, @hash : UInt64 = 0_u64)
         end
       end
@@ -1397,6 +1415,7 @@ module QueryFlow
         read_from(IO::Memory.new(bytes, writable: false))
       end
 
+      # Probes `sbbf` with primitive `value` coerced according to the column's recorded `SbbfValueKind`.
       private def sbbf_might_contain_typed?(
         sbbf : QueryFlow::Bloom::SplitBlockBloomFilter,
         kind : SbbfValueKind,
@@ -1455,12 +1474,14 @@ module QueryFlow
         end
       end
 
+      # Writes a length-prefixed (`UInt32` LE) UTF-8 string to `io`.
       private def write_string(io : IO, s : String) : Nil
         bytes = s.to_slice
         io.write_bytes(bytes.size.to_u32, IO::ByteFormat::LittleEndian)
         io.write(bytes) if bytes.size > 0
       end
 
+      # Reads a length-prefixed (`UInt32` LE) UTF-8 string from `io`.
       private def self.read_string(io : IO) : String
         len = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i32
         return "" if len == 0
@@ -1478,11 +1499,13 @@ module QueryFlow
         String.new(buf)
       end
 
+      # Reads a 1-byte boolean presence flag from `io`.
       private def self.read_flag(io : IO) : Bool
         b = io.read_byte || raise Error.new("Unexpected EOF reading CompanionIndex flag")
         b != 0_u8
       end
 
+      # Reads `byte_len` payload bytes from `io`, borrowing zero-copy when `io` is an `IO::Memory`.
       private def self.read_payload_slice(io : IO, byte_len : Int32, label : String) : Bytes
         if byte_len < 0
           raise Error.new("Invalid negative length reading #{label}")
@@ -1519,41 +1542,72 @@ module QueryFlow
     # filter.matching_chunks(cidx) # => Array(Int32)?
     # ```
     class CompanionIndexFilter
+      # Compiled timestamp range comparison predicate for `.cidx` time-bound pruning.
       private struct TimePred
+        # Target timestamp column name.
         getter col : String
+        # Comparison operator (`=`, `<`, `<=`, `>`, `>=`).
         getter op : BinaryOp
+        # Comparison threshold in UTC epoch nanoseconds.
         getter val : Int64
 
+        # Creates a new `TimePred`.
         def initialize(@col : String, @op : BinaryOp, @val : Int64)
         end
       end
 
+      # Compiled equality predicate with pre-computed XXH64 SBBF hashes for every compatible `SbbfValueKind`.
       private struct EqPred
+        # Target column name.
         getter col : String
+        # Original literal `ScalarValue`.
         getter lit : ScalarValue
+        # String value when the literal is a `String`, otherwise `nil`.
         getter str_val : String?
+        # Pre-computed XXH64 hash for `Bytes` / `Utf8View` SBBFs.
         getter str_hash : UInt64
+        # Whether `#str_hash` is populated.
         getter has_str_hash : Bool
+        # Pre-computed XXH64 hash for `Int64` SBBFs.
         getter i64_hash : UInt64
+        # Whether `#i64_hash` is populated.
         getter has_i64_hash : Bool
+        # Pre-computed XXH64 hash for `Int32` SBBFs.
         getter i32_hash : UInt64
+        # Whether `#i32_hash` is populated.
         getter has_i32_hash : Bool
+        # Whether the literal is outside `Int32` range (provably absent from `Int32` columns).
         getter i32_out_of_range : Bool
+        # Pre-computed XXH64 hash for `UInt64` SBBFs.
         getter u64_hash : UInt64
+        # Whether `#u64_hash` is populated.
         getter has_u64_hash : Bool
+        # Whether the literal is outside `UInt64` range (provably absent from `UInt64` columns).
         getter u64_out_of_range : Bool
+        # Pre-computed XXH64 hash for `UInt32` SBBFs.
         getter u32_hash : UInt64
+        # Whether `#u32_hash` is populated.
         getter has_u32_hash : Bool
+        # Whether the literal is outside `UInt32` range (provably absent from `UInt32` columns).
         getter u32_out_of_range : Bool
+        # Pre-computed XXH64 hash for `Float64` SBBFs.
         getter f64_hash : UInt64
+        # Whether `#f64_hash` is populated.
         getter has_f64_hash : Bool
+        # Pre-computed XXH64 hash for `Float32` SBBFs.
         getter f32_hash : UInt64
+        # Whether `#f32_hash` is populated.
         getter has_f32_hash : Bool
+        # Pre-computed XXH64 hash for `Bool` SBBFs.
         getter bool_hash : UInt64
+        # Whether `#bool_hash` is populated.
         getter has_bool_hash : Bool
+        # String representation used for legacy v1/v2 `BloomFilter` probes.
         getter legacy_str : String?
+        # Pre-computed trigram hash pairs for string literals of length >= 3 bytes.
         getter trigram_hashes : Array({UInt64, UInt64})?
 
+        # Creates a new `EqPred`.
         def initialize(
           @col : String,
           @lit : ScalarValue,
@@ -1583,34 +1637,50 @@ module QueryFlow
         end
       end
 
+      # Compiled `col IN (lit1, lit2, ...)` Bloom predicate.
       private struct InPred
+        # Target column name.
         getter col : String
+        # Pre-compiled equality predicates for each candidate literal in the `IN` list.
         getter items : Array(EqPred)
 
+        # Creates a new `InPred`.
         def initialize(@col : String, @items : Array(EqPred))
         end
       end
 
+      # One conjunctive branch inside a disjunctive (`OR`) Bloom predicate.
       private struct OrBloomBranch
+        # Conjunctive equality predicates in this `OR` branch.
         getter eq_preds : Array(EqPred)
+        # Conjunctive `IN` predicates in this `OR` branch.
         getter in_preds : Array(InPred)
 
+        # Creates a new `OrBloomBranch`.
         def initialize(@eq_preds : Array(EqPred), @in_preds : Array(InPred))
         end
       end
 
+      # Compiled disjunctive (`OR`) predicate where every branch has at least one Bloom-prunable predicate.
       private struct OrBloomPred
+        # Disjunctive branches (the file/chunk matches if any branch might match).
         getter branches : Array(OrBloomBranch)
 
+        # Creates a new `OrBloomPred`.
         def initialize(@branches : Array(OrBloomBranch))
         end
       end
 
+      # Compiled trigram skip predicate for substring, `LIKE`/`ILIKE`, and full-text search queries.
       private struct TrigramPred
+        # Target UTF-8 column name.
         getter col : String
+        # `true` when every group in `#groups` must match (`AND`); `false` when any group suffices (`OR`).
         getter match_all : Bool
+        # Groups of pre-computed `{h1, h2}` trigram hash pairs.
         getter groups : Array(Array({UInt64, UInt64}))
 
+        # Creates a new `TrigramPred`.
         def initialize(@col : String, @match_all : Bool, @groups : Array(Array({UInt64, UInt64})))
         end
       end
@@ -1970,6 +2040,7 @@ module QueryFlow
         result
       end
 
+      # Evaluates an `InPred` against file-level SBBF or legacy Bloom filters.
       private def file_matches_in?(
         ip : InPred,
         sbbfs : Hash(String, QueryFlow::Bloom::SplitBlockBloomFilter),
@@ -1997,6 +2068,7 @@ module QueryFlow
         true
       end
 
+      # Returns `true` if every branch of `op` references at least one file-level Bloom-indexed column.
       private def or_pred_evaluable_on_file?(
         op : OrBloomPred,
         sbbfs : Hash(String, QueryFlow::Bloom::SplitBlockBloomFilter),
@@ -2010,6 +2082,7 @@ module QueryFlow
         true
       end
 
+      # Evaluates a single conjunctive `OrBloomBranch` against file-level Bloom filters.
       private def file_branch_matches?(
         br : OrBloomBranch,
         sbbfs : Hash(String, QueryFlow::Bloom::SplitBlockBloomFilter),
@@ -2034,6 +2107,7 @@ module QueryFlow
         true
       end
 
+      # Returns `true` if every branch of `op` references at least one chunk-level SBBF-indexed column.
       private def or_pred_evaluable_on_chunks?(
         op : OrBloomPred,
         chunk_sbbfs : Hash(String, Array(QueryFlow::Bloom::SplitBlockBloomFilter)),
@@ -2046,6 +2120,7 @@ module QueryFlow
         true
       end
 
+      # Evaluates a single conjunctive `OrBloomBranch` against chunk `ci`'s per-chunk SBBFs.
       private def chunk_branch_matches?(
         br : OrBloomBranch,
         ci : Int32,
@@ -2075,6 +2150,7 @@ module QueryFlow
         true
       end
 
+      # Probes `sbbf` using the pre-computed XXH64 hash matching `kind` from `ep`.
       @[AlwaysInline]
       private def sbbf_matches_eq?(
         sbbf : QueryFlow::Bloom::SplitBlockBloomFilter,
@@ -2110,6 +2186,7 @@ module QueryFlow
         end
       end
 
+      # Pre-computes all type-compatible XXH64 SBBF hashes and trigram hashes for `col_name = lit`.
       private def self.compile_eq_pred(col_name : String, lit : ScalarValue) : EqPred
         raw = lit.value
         case raw
@@ -2247,6 +2324,7 @@ module QueryFlow
         groups
       end
 
+      # Compiles a non-negated `InListExpr` with non-null literals into an `InPred`, or `nil` if unsupported.
       private def self.compile_in_pred(conj : InListExpr) : InPred?
         return nil if conj.negated?
         col_expr = conj.expr.as?(ColumnExpr)
@@ -2264,6 +2342,7 @@ module QueryFlow
         InPred.new(col_expr.name, items)
       end
 
+      # Compiles a disjunctive `OR` expression into an `OrBloomPred` if every branch has a Bloom-prunable predicate.
       private def self.compile_or_bloom_pred(expr : BinaryExpr) : OrBloomPred?
         branches = [] of OrBloomBranch
         all_bloomable = true
@@ -2295,6 +2374,7 @@ module QueryFlow
         OrBloomPred.new(branches)
       end
 
+      # Iteratively splits top-level `OR` expressions and yields each leaf disjunct.
       private def self.each_disjunct(expr : LogicalExpr, &) : Nil
         unless expr.is_a?(BinaryExpr) && expr.op.or?
           yield expr
@@ -2311,6 +2391,7 @@ module QueryFlow
         end
       end
 
+      # Iteratively splits top-level `AND` expressions and yields each leaf conjunct.
       private def self.each_conjunct(expr : LogicalExpr, &) : Nil
         unless expr.is_a?(BinaryExpr) && expr.op.and?
           yield expr
@@ -2327,6 +2408,7 @@ module QueryFlow
         end
       end
 
+      # Extracts `{column_name, op, literal}` from a binary comparison, normalizing `lit <op> col` forms.
       private def self.extract_col_op_lit(expr : BinaryExpr) : {String?, BinaryOp?, ScalarValue?}
         if expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)
           {expr.left.as(ColumnExpr).name, expr.op, expr.right.as(LiteralExpr).value}
@@ -2338,6 +2420,7 @@ module QueryFlow
         end
       end
 
+      # Reverses an inequality operator when swapping operand sides (`<` <-> `>`, `<=` <-> `>=`).
       private def self.flip_comparison(op : BinaryOp) : BinaryOp
         case op
         when .lt?  then BinaryOp::Gt
@@ -2348,6 +2431,7 @@ module QueryFlow
         end
       end
 
+      # Extracts a lossless `Int64` value from `lit`, or `nil` if not an integer scalar.
       private def self.scalar_to_int64(lit : ScalarValue) : Int64?
         case raw = lit.value
         when Int64  then raw
@@ -2358,6 +2442,7 @@ module QueryFlow
         end
       end
 
+      # Returns `true` if any value in `[min_v, max_v]` can satisfy `x <op> val`.
       @[AlwaysInline]
       private def range_might_match?(min_v : Int64, max_v : Int64, val : Int64, op : BinaryOp) : Bool
         case op
