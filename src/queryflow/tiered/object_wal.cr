@@ -147,14 +147,22 @@ module QueryFlow
       # Whether IEEE CRC32 trailers are appended to `WalFormat::SequinsBincode` entries.
       getter? bincode_checksum : Bool
 
+      # Detached immutable snapshot of buffered WAL entries ready for lock-free object-store upload.
       private struct PendingSnapshot
+        # Target object-store key for this micro-segment.
         getter path : String
+        # Serialized segment bytes to upload.
         getter data : Bytes
+        # Number of WAL entries encoded in `data`.
         getter count : Int32
+        # Sequence number of the first entry in this snapshot.
         getter first_seq : UInt64
+        # Sequence number of the last entry in this snapshot.
         getter last_seq : UInt64
+        # Timestamp when the earliest buffered entry in this snapshot was appended.
         getter since : Time::Instant?
 
+        # Creates a new `PendingSnapshot`.
         def initialize(
           @path : String,
           @data : Bytes,
@@ -292,6 +300,7 @@ module QueryFlow
         end
       end
 
+      # Lists all WAL segment paths in sorted basename order without acquiring `@io_mutex`.
       private def list_all_segment_paths_unlocked : Array(String)
         found = list_segments_in(wal_dir)
         if found.empty? && @include_legacy_root_wal
@@ -302,6 +311,7 @@ module QueryFlow
         found
       end
 
+      # Lists all `segment_*.wal` object keys directly under `dir`.
       private def list_segments_in(dir : String) : Array(String)
         prefix = "#{dir}/"
         found = [] of String
@@ -537,11 +547,13 @@ module QueryFlow
         end
       end
 
+      # Returns the effective buffered byte threshold that triggers a micro-segment flush.
       private def effective_flush_threshold_bytes : Int64
         return 0_i64 if @group_commit_bytes == 0_i64
         Math.min(@group_commit_bytes, @max_segment_bytes)
       end
 
+      # Spawns the periodic background group-commit flush fiber ticking every `interval`.
       private def start_background_flusher(interval : Time::Span) : Nil
         stop = Channel(Nil).new
         done = Channel(Nil).new(1)
@@ -577,6 +589,7 @@ module QueryFlow
         end
       end
 
+      # Encodes and appends a single entry into `@pending_buf` while holding `@mutex`.
       private def buffer_entry_unlocked(
         tag : String,
         payload : Bytes,
@@ -630,6 +643,7 @@ module QueryFlow
         PendingSnapshot.new(path, copy, count, first_seq, last_seq, since)
       end
 
+      # Uploads a sequence of snapshots in order, re-queuing any remaining snapshots on failure.
       private def write_snapshots_or_requeue(snapshots : Array(PendingSnapshot)) : Nil
         snapshots.each_with_index do |snap, idx|
           begin
@@ -643,6 +657,7 @@ module QueryFlow
         end
       end
 
+      # Re-inserts a failed upload snapshot back into `@pending_buf` in sequence order for retry.
       private def requeue_failed_snapshot(snap : PendingSnapshot) : Nil
         @mutex.synchronize do
           if @pending_count == 0
@@ -677,6 +692,7 @@ module QueryFlow
         end
       end
 
+      # Uploads `snap` to object storage under `@io_mutex`, re-queuing it on transient error.
       private def write_segment_snapshot(snap : PendingSnapshot) : Nil
         @io_mutex.synchronize do
           begin
@@ -692,6 +708,7 @@ module QueryFlow
         end
       end
 
+      # Reads the highest durable watermark across primary and legacy paths without acquiring `@io_mutex`.
       private def load_watermark_unlocked : UInt64
         candidates = if @format.sequins_bincode?
                        [
@@ -722,6 +739,7 @@ module QueryFlow
         best
       end
 
+      # Decodes a binary (8-byte LE `UInt64`) or ASCII decimal watermark payload.
       private def decode_watermark_bytes(path : String, raw : Bytes) : UInt64
         return 0_u64 if raw.empty?
         if File.basename(path) == WATERMARK_BINARY_FILE && raw.size == 8
@@ -738,6 +756,7 @@ module QueryFlow
         end
       end
 
+      # Scans existing watermark and tail WAL segments on startup to initialize `@next_seq` and `@next_segment_num`.
       private def recover_next_seq : Nil
         max_seq = load_watermark_unlocked
         @cached_watermark.set(max_seq)
@@ -773,6 +792,7 @@ module QueryFlow
         @next_segment_num = max_seg_num + 1_u64
       end
 
+      # Encodes a v1 (`QWAL`) or v2 (`QWA2`, multi-tenant) entry with trailing IEEE CRC32 into `io`.
       private def encode_qwal_entry(
         io : IO::Memory,
         seq : UInt64,
@@ -857,6 +877,7 @@ module QueryFlow
         end
       end
 
+      # Detects the segment wire format from its leading bytes and yields each valid `WalEntry`.
       private def parse_segment(bytes : Bytes, &block : WalEntry ->) : Nil
         return if bytes.empty?
         if bytes.size < 4
@@ -871,6 +892,7 @@ module QueryFlow
         end
       end
 
+      # Parses a `QWAL`/`QWA2` segment, validating CRC32 checksums and stopping on corruption.
       private def parse_qwal_segment(bytes : Bytes, &block : WalEntry ->) : Nil
         pos = 0
         total = bytes.size
@@ -977,6 +999,7 @@ module QueryFlow
         end
       end
 
+      # Parses a `SequinsBincode` (v1/v2/v3) segment, validating bounds and CRC32 trailers.
       private def parse_bincode_segment(bytes : Bytes, &block : WalEntry ->) : Nil
         pos = 0
         total = bytes.size

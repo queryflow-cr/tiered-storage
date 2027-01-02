@@ -235,6 +235,7 @@ module QueryFlow
         new(bucket_bits, files, buckets)
       end
 
+      # Interns `path` into `@files` and returns its 0-based `UInt32` file ID.
       private def intern_file(path : String) : UInt32
         if existing = @file_to_id[path]?
           return existing

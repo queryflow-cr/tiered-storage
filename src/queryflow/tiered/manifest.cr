@@ -90,6 +90,7 @@ module QueryFlow
         nil
       end
 
+      # Returns the longest valid UTF-8 prefix of `s` fitting within `max_bytes`.
       private def self.utf8_prefix(s : String, max_bytes : Int32) : String
         return "" if max_bytes <= 0
         bytes = s.to_slice
@@ -102,6 +103,7 @@ module QueryFlow
         String.new(bytes[0, cut])
       end
 
+      # Lexicographically compares two raw byte spans `(p1, l1)` and `(p2, l2)`.
       @[AlwaysInline]
       private def self.compare_raw_bytes(p1 : Pointer(UInt8), l1 : Int32, p2 : Pointer(UInt8), l2 : Int32) : Int32
         min_len = l1 < l2 ? l1 : l2
@@ -729,6 +731,7 @@ module QueryFlow
         )
       end
 
+      # Aggregates cold-only `TableStatistics` across all manifest file entries matching `tenant_id`.
       private def compute_cold_table_statistics(
         schema : Arrow::Schema,
         tenant_id : String?,
@@ -956,13 +959,20 @@ module QueryFlow
       # TTL for the local cached latest manifest snapshot.
       getter cache_ttl : Time::Span
 
+      # Cached `TableManifest` snapshot paired with its fetch timestamp and object-store metadata for validation.
       private class CachedSnapshot
+        # Cached manifest snapshot, or `nil` for negative-cached absence.
         getter manifest : TableManifest?
+        # Monotonic instant when this cache entry was populated.
         getter cached_at : Time::Instant
+        # Optional object-store ETag of `latest.json` at fetch time.
         getter e_tag : String?
+        # Byte size of `latest.json` at fetch time (`-1` if unknown).
         getter size : Int64
+        # Optional last-modified timestamp of `latest.json` at fetch time.
         getter last_modified : Time?
 
+        # Creates a new `CachedSnapshot`.
         def initialize(
           @manifest : TableManifest?,
           @cached_at : Time::Instant,
@@ -1106,6 +1116,7 @@ module QueryFlow
         to_delete.size
       end
 
+      # Lists all immutable `v<N>.json` snapshot files directly under `@manifest_dir`, sorted by version.
       private def list_version_entries : Array({UInt64, String})
         dir = @manifest_dir.rstrip('/')
         prefix = dir.empty? ? "" : "#{dir}/"
@@ -1124,6 +1135,7 @@ module QueryFlow
         entries
       end
 
+      # Extracts the tenant identifier from `@manifest_dir` when it follows the `.../tenants/<id>` convention.
       private def infer_tenant_from_manifest_dir : String?
         if m = @manifest_dir.match(/(?:^|\/)tenants\/([^\/]+)\/?$/)
           m[1]
@@ -1132,6 +1144,7 @@ module QueryFlow
         end
       end
 
+      # Infers a single common `tenant_id` across all files in `snap`, or returns `nil` if empty or mixed.
       private def infer_tenant_from_files(snap : TableManifest) : String?
         return nil if snap.files.empty?
         first = snap.files[0].tenant_id
@@ -1235,6 +1248,7 @@ module QueryFlow
         cur
       end
 
+      # Fetches object metadata for `path`, returning `nil` if the object does not exist.
       private def head_if_exists(path : String) : IOStore::ObjectMeta?
         @store.head(path)
       rescue IOStore::NotFoundError
@@ -1311,6 +1325,7 @@ module QueryFlow
         end
       end
 
+      # Extracts the top-level `snapshot_id` integer from raw manifest JSON bytes without full deserialization.
       private def extract_snapshot_id(raw : Bytes) : UInt64?
         parser = JSON::PullParser.new(String.new(raw))
         return nil unless parser.kind.begin_object?
@@ -1384,40 +1399,62 @@ module QueryFlow
         IsNotNull
       end
 
+      # Compiled integer zone-map predicate against a column's `min_i64`/`max_i64` bounds.
       private struct IntPredicate
+        # Target column name.
         getter col : String
+        # Comparison operator.
         getter op : Op
+        # Scalar threshold value for non-`IN` comparisons.
         getter val : Int64
+        # Candidate values for `Op::In` predicates.
         getter in_vals : Array(Int64)?
 
+        # Creates a new `IntPredicate`.
         def initialize(@col : String, @op : Op, @val : Int64 = 0_i64, @in_vals : Array(Int64)? = nil)
         end
       end
 
+      # Compiled floating-point zone-map predicate against a column's `min_f64`/`max_f64` bounds.
       private struct FloatPredicate
+        # Target column name.
         getter col : String
+        # Comparison operator.
         getter op : Op
+        # Scalar threshold value for non-`IN` comparisons.
         getter val : Float64
+        # Candidate values for `Op::In` predicates.
         getter in_vals : Array(Float64)?
 
+        # Creates a new `FloatPredicate`.
         def initialize(@col : String, @op : Op, @val : Float64 = 0.0, @in_vals : Array(Float64)? = nil)
         end
       end
 
+      # Compiled string zone-map predicate against a column's `min_str`/`max_str` bounds.
       private struct StringPredicate
+        # Target column name.
         getter col : String
+        # Comparison operator.
         getter op : Op
+        # Scalar threshold string for non-`IN` comparisons.
         getter val : String
+        # Candidate strings for `Op::In` predicates.
         getter in_vals : Array(String)?
 
+        # Creates a new `StringPredicate`.
         def initialize(@col : String, @op : Op, @val : String = "", @in_vals : Array(String)? = nil)
         end
       end
 
+      # Compiled `IS NULL` / `IS NOT NULL` predicate against a column's `null_count`.
       private struct NullPredicate
+        # Target column name.
         getter col : String
+        # `true` for `IS NULL`, `false` for `IS NOT NULL`.
         getter? is_null : Bool
 
+        # Creates a new `NullPredicate`.
         def initialize(@col : String, @is_null : Bool)
         end
       end
@@ -1756,6 +1793,7 @@ module QueryFlow
         true
       end
 
+      # Iteratively splits top-level `AND` expressions and yields each leaf conjunct.
       private def self.each_conjunct(expr : LogicalExpr, &) : Nil
         unless expr.is_a?(BinaryExpr) && expr.op.and?
           yield expr
@@ -1772,6 +1810,7 @@ module QueryFlow
         end
       end
 
+      # Extracts an `Int64` value from `lit` if it is a lossless integer scalar, otherwise `nil`.
       private def self.extract_i64(lit : ScalarValue) : Int64?
         case raw = lit.value
         when Int64  then raw
@@ -1782,6 +1821,7 @@ module QueryFlow
         end
       end
 
+      # Extracts a `Float64` value from `lit` if it is a floating-point scalar, otherwise `nil`.
       private def self.extract_f64(lit : ScalarValue) : Float64?
         case raw = lit.value
         when Float64 then raw

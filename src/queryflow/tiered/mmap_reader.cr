@@ -83,6 +83,7 @@ module QueryFlow
         Bytes.new(@ptr, @size.to_i32)
       end
 
+      # Idempotently unmaps the underlying memory region via `munmap`.
       private def unmap! : Nil
         return if @unmapped.swap(true)
         {% if flag?(:unix) %}
@@ -132,6 +133,7 @@ module QueryFlow
         release_region!
       end
 
+      # Idempotently releases the retained `MmapRegion` reference.
       private def release_region! : Nil
         return if @released.swap(true)
         if r = @region
@@ -289,6 +291,8 @@ module QueryFlow
         @cache = MmapFileCache.new(max_entries)
       end
 
+      # Opens a read-only `IO` for `path`, returning a zero-copy `MmapSliceIO` when
+      # the file can be mmapped or falling back to `@local.open_read_io`.
       def open_read_io(path : String) : IO
         full = @local.resolve(path)
         region = begin
@@ -304,6 +308,7 @@ module QueryFlow
         end
       end
 
+      # Opens a read-only `IO` for `path`, yields it to the block, and closes it on return.
       def open_read(path : String, &)
         io = open_read_io(path)
         begin
@@ -313,6 +318,7 @@ module QueryFlow
         end
       end
 
+      # Returns the byte size of `path`, serving from the mmap cache when present.
       def head_size(path : String) : Int64
         if sz = @cache.size_of?(path)
           return sz
@@ -320,6 +326,8 @@ module QueryFlow
         @local.head_size(path)
       end
 
+      # Reads `length` bytes starting at `offset` from `path`, serving directly from
+      # the mmap cache when available.
       def get_range(path : String, offset : Int64, length : Int64) : Bytes
         return Bytes.empty if length <= 0_i64
         full = @local.resolve(path)
@@ -347,36 +355,44 @@ module QueryFlow
         end
       end
 
+      # Reads and returns the full contents of `path` from the underlying local store.
       def get(path : String) : Bytes
         @local.get(path)
       end
 
+      # Reads and returns the full contents of `path`, or `nil` if it does not exist.
       def get_if_exists(path : String) : Bytes?
         @local.get_if_exists(path)
       end
 
+      # Evicts any cached mapping for `path` and writes `data` to the underlying local store.
       def put(path : String, data : Bytes) : Nil
         @cache.evict(path)
         @local.put(path, data)
       end
 
+      # Atomically writes `data` to `path` only if it does not already exist.
       def put_if_absent(path : String, data : Bytes) : Bool
         @local.put_if_absent(path, data)
       end
 
+      # Lists object keys under `prefix` from the underlying local store.
       def list(prefix : String = "") : Array(String)
         @local.list(prefix)
       end
 
+      # Returns `true` if `path` exists in the underlying local store.
       def exists?(path : String) : Bool
         @local.exists?(path)
       end
 
+      # Evicts any cached mapping for `path` and deletes it from the underlying local store.
       def delete(path : String) : Nil
         @cache.evict(path)
         @local.delete(path)
       end
 
+      # Evicts cached mappings for all `paths` and deletes them from the underlying local store.
       def delete_many(paths : Array(String)) : Int32
         paths.each { |p| @cache.evict(p) }
         @local.delete_many(paths)
